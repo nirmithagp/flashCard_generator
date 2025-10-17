@@ -1,0 +1,187 @@
+import streamlit as st
+import os
+import fitz  # PyMuPDF
+from docx import Document
+from transformers import pipeline, T5Tokenizer, T5ForConditionalGeneration
+import spacy
+import en_core_web_sm
+
+# Load models
+st.write("Loading models...")
+summarizer = pipeline("summarization", model='facebook/bart-large-cnn')
+tokenizer = T5Tokenizer.from_pretrained("valhalla/t5-base-qg-hl", use_fast=False)
+model = T5ForConditionalGeneration.from_pretrained("valhalla/t5-base-qg-hl")
+qg_pipeline = pipeline("text2text-generation", model=model, tokenizer=tokenizer)
+nlp = spacy.load("en_core_web_sm")
+st.success("Models loaded successfully!")
+
+# --- File extractors ---
+def extract_text_pdf(file, start, end):
+    file.seek(0)  # Reset file pointer
+    pdf = fitz.open(stream=file.read(), filetype="pdf")
+    text = ""
+    for i in range(start - 1, end):
+        if i < len(pdf):
+            page_text = pdf[i].get_text("text").replace("-\n", "")
+            text += " ".join(page_text.split()) + "\n\n"
+    return text.strip()
+
+def extract_text_docx(file):
+    doc = Document(file)
+    return "\n".join([p.text for p in doc.paragraphs if p.text.strip()])
+
+def extract_text_txt(file):
+    return file.read().decode("utf-8")
+
+def chunk_text(text, max_words=500):
+    words = text.split()
+    return [" ".join(words[i:i + max_words]) for i in range(0, len(words), max_words)]
+
+# --- Summarizer ---
+def summarize_text(text):
+    chunks = chunk_text(text)
+    summaries = []
+    for idx, chunk in enumerate(chunks):
+        try:
+            st.write(f"Summarizing chunk {idx + 1}/{len(chunks)}...")
+            summary = summarizer(chunk, max_length=500, min_length=200, do_sample=False)[0]['summary_text']
+            summaries.append(summary)
+        except Exception as e:
+            st.error(f"Summarization failed for chunk {idx + 1}: {e}")
+    return " ".join(summaries)
+
+# --- Question Generation ---
+def generate_qa(summary):
+    st.write("Generating Q&A pairs...")
+    doc = nlp(summary)
+    answers = set(ent.text for ent in doc.ents if ent.label_ in [
+        "PERSON", "ORG", "GPE", "DATE", "EVENT", "NORP", "CARDINAL", "ORDINAL", "WORK_OF_ART"
+    ])
+    st.write(f"Named Entities Found: {answers}")
+
+    qa_pairs = []
+    for answer in answers:
+        if answer in summary:
+            highlighted = summary.replace(answer, f"<hl> {answer} <hl>")
+            prompt = f"generate question: {highlighted}"
+            try:
+                result = qg_pipeline(prompt)
+                question = result[0]['generated_text']
+                qa_pairs.append((question, answer))
+            except Exception as e:
+                st.error(f"Error generating question for '{answer}': {e}")
+    return qa_pairs
+
+# --- Flashcard Renderer ---
+def render_flashcards(qa_pairs):
+    # Custom CSS
+    st.markdown("""
+    <style>
+    .flashcard {
+        height: 180px;
+        perspective: 1000px;
+        margin-bottom: 20px;
+    }
+    .card-inner {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        text-align: center;
+        transition: transform 0.8s;
+        transform-style: preserve-3d;
+    }
+    .flashcard:hover .card-inner {
+        transform: rotateY(180deg);
+    }
+    .card-front, .card-back {
+        position: absolute;
+        width: 100%;
+        height: 100%;
+        -webkit-backface-visibility: hidden;
+        backface-visibility: hidden;
+        border-radius: 12px;
+        padding: 15px;
+        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.1);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 15px;
+        font-family: 'Segoe UI', sans-serif;
+        background-color: white;
+        color: #222;
+        border: 1px solid #eee;
+        box-sizing: border-box;
+        word-wrap: break-word;
+        overflow: hidden;
+    }
+    .card-back {
+        transform: rotateY(180deg);
+    }
+    </style>
+    """, unsafe_allow_html=True)
+
+    for i in range(0, len(qa_pairs), 4):
+        cols = st.columns(4)
+        for col, (q, a) in zip(cols, qa_pairs[i:i + 4]):
+            with col:
+                safe_q = str(q).replace('"', '&quot;').replace("'", "&apos;")
+                safe_a = str(a).replace('"', '&quot;').replace("'", "&apos;")
+                st.markdown(f"""
+                <div class="flashcard">
+                    <div class="card-inner">
+                        <div class="card-front"><strong>Q:</strong> {safe_q}</div>
+                        <div class="card-back"><strong>A:</strong> {safe_a}</div>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+# --- Streamlit UI ---
+st.title("📘 Smart Flashcard Generator from Files")
+st.write("Upload your file to generate a summary and flashcards with questions and answers.")
+
+uploaded_file = st.file_uploader("Choose a PDF, DOCX, or TXT file", type=["pdf", "docx", "txt"])
+
+# Input options
+text = ""
+start = end = None
+
+if uploaded_file:
+    file_ext = os.path.splitext(uploaded_file.name)[1].lower()
+
+    if file_ext == ".pdf":
+        start = st.number_input("Start Page", min_value=1, value=1)
+        end = st.number_input("End Page", min_value=start, value=start)
+
+    if st.button("Extract & Summarize"):
+        try:
+            with st.spinner("Extracting text..."):
+                if file_ext == ".pdf":
+                    text = extract_text_pdf(uploaded_file, start, end)
+                elif file_ext == ".docx":
+                    text = extract_text_docx(uploaded_file)
+                elif file_ext == ".txt":
+                    text = extract_text_txt(uploaded_file)
+
+            if not text:
+                st.warning("No text extracted from the file.")
+            else:
+                st.success("Text extracted successfully.")
+                st.subheader("Extracted Text Preview")
+                st.text(text[:1000] + "..." if len(text) > 1000 else text)
+
+                with st.spinner("Summarizing..."):
+                    summary = summarize_text(text)
+                    st.subheader("Summary")
+                    st.write(summary)
+
+                with st.spinner("Generating Flashcards..."):
+                    qa_pairs = generate_qa(summary)
+
+                if qa_pairs:
+                    st.subheader("🃏 Flashcards (Hover to Flip)")
+                    render_flashcards(qa_pairs)
+                else:
+                    st.warning("No flashcards could be generated from the summary.")
+
+        except Exception as e:
+            st.error(f"An error occurred: {e}")
